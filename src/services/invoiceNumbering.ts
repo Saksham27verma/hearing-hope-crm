@@ -76,14 +76,33 @@ export async function peekNextInvoiceNumber(
   db: Firestore,
   docId: string = DEFAULT_INVOICE_SETTINGS_DOC_ID
 ): Promise<string> {
+  const [next] = await peekNextInvoiceNumbers(db, 1, docId);
+  return next;
+}
+
+/**
+ * Read-only preview of the next `count` sequential invoice numbers (same rules as
+ * `allocateNextInvoiceNumber`). Nothing is reserved.
+ */
+export async function peekNextInvoiceNumbers(
+  db: Firestore,
+  count: number,
+  docId: string = DEFAULT_INVOICE_SETTINGS_DOC_ID
+): Promise<string[]> {
+  const total = Math.max(0, Math.floor(count));
+  if (total === 0) return [];
   const ref = invoiceSettingsDocRef(db, docId);
   const snap = await getDoc(ref);
   const settings = normalizeInvoiceSettings(snap.exists() ? (snap.data() as Record<string, unknown>) : undefined);
 
   const lastSeq = await inferLastInvoiceSequenceFromRecentSales(db, settings, 50);
   const desiredNext = computeDesiredNextSequence(settings, lastSeq);
-  const previewN = Math.max(settings.next_number, desiredNext);
-  return formatInvoiceNumber(settings, previewN);
+  let start = Math.max(settings.next_number, desiredNext);
+  if (!Number.isFinite(start) || start < 1) start = 1;
+  start = Math.floor(start);
+  return Array.from({ length: total }, (_, i) =>
+    formatInvoiceNumber(settings, Math.min(MAX_INVOICE_SEQUENCE, start + i))
+  );
 }
 
 /**

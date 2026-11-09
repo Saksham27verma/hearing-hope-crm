@@ -7,7 +7,11 @@ import {
   deleteField,
   type Firestore,
 } from 'firebase/firestore';
-import { resolveEnquirySaleInvoiceNumber } from '@/lib/sales-invoicing/enquiryInvoiceNumber';
+import {
+  planEnquirySaleInvoiceNumber,
+  resolveEnquirySaleInvoiceNumber,
+  type EnquirySaleInvoicePlan,
+} from '@/lib/sales-invoicing/enquiryInvoiceNumber';
 import {
   enquiryVisitSaleDateToTimestamp,
   parseEnquiryVisitSaleDate,
@@ -95,6 +99,11 @@ export type UpsertEnquiryVisitSaleArgs = {
   };
   priorVisitInvoice?: unknown;
   onNewSale?: (saleId: string) => void;
+  /**
+   * When false, a visit that would need a brand-new invoice # is skipped instead (nothing is taken
+   * from the invoice sequence). Defaults to true.
+   */
+  allowNewInvoiceNumber?: boolean;
 };
 
 export type UpsertEnquiryVisitSaleResult = {
@@ -106,7 +115,15 @@ export type UpsertEnquiryVisitSaleResult = {
   skipped?: boolean;
   /** The visit carried another visit's invoice #; callers should drop it from the saved visit. */
   foreignInvoiceDropped?: boolean;
+  /** Skipped because it needed a new invoice # and `allowNewInvoiceNumber` was false. */
+  newInvoiceDeclined?: boolean;
 };
+
+/** What saving a visit would do to its invoice — computed without writing or using up a number. */
+export type EnquiryVisitSalePreview =
+  | { outcome: 'skip'; foreignInvoiceDropped?: boolean }
+  | { outcome: 'keep'; invoiceNumber: string; saleId?: string }
+  | { outcome: 'new'; foreignInvoiceDropped?: boolean };
 
 /**
  * Create: visit purchaseDate/visitDate. Update: keep existing saleDate unless that visit date changed.
@@ -152,12 +169,39 @@ export function stripVisitInvoiceLink(visit: Record<string, unknown>): Record<st
   return next;
 }
 
-/**
- * One `sales` document per enquiry visit — update in place, never add a second invoice on re-save.
- */
-export async function upsertSaleForEnquiryVisit(
-  args: UpsertEnquiryVisitSaleArgs,
-): Promise<UpsertEnquiryVisitSaleResult> {
+function skippedResult(extra: Partial<UpsertEnquiryVisitSaleResult> = {}): UpsertEnquiryVisitSaleResult {
+  return {
+    saleId: '',
+    invoiceNumber: '',
+    created: false,
+    visitInvoicePatched: false,
+    skippedUnchanged: false,
+    skipped: true,
+    ...extra,
+  };
+}
+
+type VisitSaleResolution =
+  | { kind: 'skip'; result: UpsertEnquiryVisitSaleResult }
+  | {
+      kind: 'ready';
+      visitIndex: number;
+      visit: Record<string, unknown>;
+      priorVisitInvoice: unknown;
+      existingSales: SaleRecord[];
+      canonical: SaleRecord | null;
+      existingData: SaleRecord | undefined;
+      saleDate: ReturnType<typeof enquiryVisitSaleDateToTimestamp> | null;
+      existingVisitInvoice: string;
+      priorInvoiceForResolve: unknown;
+      invoicePlan: EnquirySaleInvoicePlan;
+      visitInvoiceIsForeign: boolean;
+    };
+
+/** Every read needed to invoice a visit; no writes and no invoice # is taken. */
+async function resolveVisitSale(
+  args: Omit<UpsertEnquiryVisitSaleArgs, 'actor' | 'onNewSale' | 'allowNewInvoiceNumber'>,
+): Promise<VisitSaleResolution> {
   const visitIndex = normalizeEnquiryVisitIndex(args.visitIndex);
   const data = args.enquiry;
   // An invoice # copied onto this visit from another visit (older data) is not this visit's invoice:
@@ -176,26 +220,8 @@ export async function upsertSaleForEnquiryVisit(
     : args.priorVisitInvoice;
   if (visitInvoiceIsForeign && !isExplicitEnquirySaleVisit(visit)) {
     // Only reached because of the copied invoice — not a sale visit, so nothing to invoice.
-    return {
-      saleId: '',
-      invoiceNumber: '',
-      created: false,
-      visitInvoicePatched: false,
-      skippedUnchanged: false,
-      skipped: true,
-      foreignInvoiceDropped: true,
-    };
+    return { kind: 'skip', result: skippedResult({ foreignInvoiceDropped: true }) };
   }
-  const products = Array.isArray(visit.products) ? visit.products : [];
-
-  const totals = readVisitSaleTotals(visit);
-  const grossSalesBeforeTax = totals.grossSalesBeforeTax;
-  const gstAmount = totals.gstAmount;
-  const { exchangeCredit, exchangePriorVisitIndex } = readExchangeFieldsFromVisit(visit);
-  const grandTotal = saleGrandTotalFromVisit(visit);
-  const hasExchangeCredit = exchangeCredit > 0;
-  const hasExchangePrior =
-    typeof exchangePriorVisitIndex === 'number' && exchangePriorVisitIndex >= 0;
 
   const existingSales = await findSalesForEnquiryVisitMirror(
     args.db,
@@ -207,6 +233,21 @@ export async function upsertSaleForEnquiryVisit(
   );
   const activeSales = existingSales.filter((s) => !isSaleCancelled(s));
   const canonical = chooseCanonicalSaleRecord(activeSales);
+  const existingData = canonical?.id
+    ? existingSales.find((s) => s.id === canonical.id)
+    : undefined;
+
+  // Decide before any number is taken: a new sale needs a usable visit / purchase date.
+  const saleDate = resolveSaleDateForUpsert(
+    visit,
+    existingData as Record<string, unknown> | undefined,
+  );
+  if (!saleDate && !canonical?.id) {
+    return {
+      kind: 'skip',
+      result: skippedResult(visitInvoiceIsForeign ? { foreignInvoiceDropped: true } : {}),
+    };
+  }
 
   // No sale of ours carries the visit's number: if another patient's sale holds it, allocate a new one.
   let existingVisitInvoice = visitInvoiceNumberFromVisit(visit);
@@ -219,6 +260,88 @@ export async function upsertSaleForEnquiryVisit(
       priorInvoiceForResolve = undefined;
     }
   }
+  const invoicePlan = planEnquirySaleInvoiceNumber({
+    existingVisitInvoice,
+    existingSalesInvoice: canonical?.invoiceNumber,
+    priorVisitInvoice: priorInvoiceForResolve,
+    currentSaleId: canonical?.id,
+  });
+
+  return {
+    kind: 'ready',
+    visitIndex,
+    visit,
+    priorVisitInvoice,
+    existingSales,
+    canonical,
+    existingData,
+    saleDate,
+    existingVisitInvoice,
+    priorInvoiceForResolve,
+    invoicePlan,
+    visitInvoiceIsForeign,
+  };
+}
+
+/**
+ * Dry run of `upsertSaleForEnquiryVisit`: says whether the visit keeps its invoice, needs a new
+ * invoice number, or is skipped — without writing anything or using up a number.
+ */
+export async function previewSaleForEnquiryVisit(
+  args: Omit<UpsertEnquiryVisitSaleArgs, 'actor' | 'onNewSale' | 'allowNewInvoiceNumber'>,
+): Promise<EnquiryVisitSalePreview> {
+  const r = await resolveVisitSale(args);
+  if (r.kind === 'skip') {
+    return { outcome: 'skip', foreignInvoiceDropped: r.result.foreignInvoiceDropped };
+  }
+  if (r.invoicePlan.kind === 'allocate') {
+    return { outcome: 'new', foreignInvoiceDropped: r.visitInvoiceIsForeign };
+  }
+  return {
+    outcome: 'keep',
+    invoiceNumber:
+      r.invoicePlan.kind === 'reuse'
+        ? r.invoicePlan.invoiceNumber
+        : normalizeInvoiceNumberString(r.canonical?.invoiceNumber),
+    saleId: r.canonical?.id,
+  };
+}
+
+/**
+ * One `sales` document per enquiry visit — update in place, never add a second invoice on re-save.
+ */
+export async function upsertSaleForEnquiryVisit(
+  args: UpsertEnquiryVisitSaleArgs,
+): Promise<UpsertEnquiryVisitSaleResult> {
+  const resolved = await resolveVisitSale(args);
+  if (resolved.kind === 'skip') return resolved.result;
+  if (resolved.invoicePlan.kind === 'allocate' && args.allowNewInvoiceNumber === false) {
+    return skippedResult({ newInvoiceDeclined: true });
+  }
+
+  const {
+    visitIndex,
+    visit,
+    priorVisitInvoice,
+    existingSales,
+    canonical,
+    existingData,
+    saleDate,
+    existingVisitInvoice,
+    priorInvoiceForResolve,
+  } = resolved;
+  const data = args.enquiry;
+  const products = Array.isArray(visit.products) ? visit.products : [];
+
+  const totals = readVisitSaleTotals(visit);
+  const grossSalesBeforeTax = totals.grossSalesBeforeTax;
+  const gstAmount = totals.gstAmount;
+  const { exchangeCredit, exchangePriorVisitIndex } = readExchangeFieldsFromVisit(visit);
+  const grandTotal = saleGrandTotalFromVisit(visit);
+  const hasExchangeCredit = exchangeCredit > 0;
+  const hasExchangePrior =
+    typeof exchangePriorVisitIndex === 'number' && exchangePriorVisitIndex >= 0;
+
   const invoiceNumber = await resolveEnquirySaleInvoiceNumber({
     db: args.db,
     existingVisitInvoice,
@@ -228,16 +351,13 @@ export async function upsertSaleForEnquiryVisit(
   });
 
   const salesperson = resolveSalespersonFromEnquiryVisit(visit);
-  const existingData = canonical?.id
-    ? existingSales.find((s) => s.id === canonical.id)
-    : undefined;
 
   const visitInvoicePatched =
     visitInvoiceNumberFromVisit(visit) !== normalizeInvoiceNumberString(invoiceNumber);
 
   const mirrorUnchanged =
     Boolean(canonical?.id) &&
-    normalizeInvoiceNumberString(canonical.invoiceNumber) ===
+    normalizeInvoiceNumberString(canonical?.invoiceNumber) ===
       normalizeInvoiceNumberString(invoiceNumber) &&
     saleRecordMatchesVisitMirror(
       canonical as SaleRecord,
@@ -266,23 +386,6 @@ export async function upsertSaleForEnquiryVisit(
       created: false,
       visitInvoicePatched,
       skippedUnchanged: true,
-    };
-  }
-
-  const saleDate = resolveSaleDateForUpsert(
-    visit,
-    existingData as Record<string, unknown> | undefined,
-  );
-
-  if (!saleDate && !canonical?.id) {
-    return {
-      saleId: '',
-      invoiceNumber: '',
-      created: false,
-      visitInvoicePatched: false,
-      skippedUnchanged: false,
-      skipped: true,
-      ...(visitInvoiceIsForeign ? { foreignInvoiceDropped: true } : {}),
     };
   }
 

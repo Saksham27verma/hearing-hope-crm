@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Box, 
   Typography, 
@@ -45,11 +45,19 @@ import { buildExchangeInventoryRestores } from '@/lib/enquiries/exchangeInventor
 import { restoreInventoryForSalesReturnRows } from '@/lib/inventory/restoreInventoryForSalesReturn';
 import {
   isInvoicableEnquirySaleVisit,
+  previewSaleForEnquiryVisit,
   stripVisitInvoiceLink,
   upsertSaleForEnquiryVisit,
 } from '@/lib/sales-invoicing/enquiryVisitSaleUpsert';
 import { cancelActiveSalesForEnquiryVisitReturn } from '@/lib/sales-invoicing/enquiryVisitSaleDedupe';
 import { syncInvoiceRemarksToLinkedSales } from '@/lib/sales-invoicing/syncInvoiceRemarksToSales';
+import {
+  describeVisitForInvoicePlan,
+  savedVisitShouldAlreadyBeInvoiced,
+  type VisitInvoicePlanRow,
+} from '@/lib/sales-invoicing/visitInvoicePlan';
+import { peekNextInvoiceNumbers } from '@/services/invoiceNumbering';
+import VisitInvoiceConfirmDialog from '@/components/enquiries/VisitInvoiceConfirmDialog';
 
 interface EditEnquiryPageProps {
   params: Promise<{ id: string }>;
@@ -63,6 +71,24 @@ export default function EditEnquiryPage({ params }: EditEnquiryPageProps) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resolvedParams, setResolvedParams] = useState<{ id: string } | null>(null);
+  const [invoiceConfirm, setInvoiceConfirm] = useState<{
+    rows: VisitInvoicePlanRow[];
+    nextNumbers: string[];
+  } | null>(null);
+  const invoiceConfirmResolver = useRef<((approved: Set<number> | null) => void) | null>(null);
+
+  /** Resolves with the visit indices allowed a new invoice #, or null when the user goes back. */
+  const askInvoiceConfirmation = (rows: VisitInvoicePlanRow[], nextNumbers: string[]) =>
+    new Promise<Set<number> | null>((resolve) => {
+      invoiceConfirmResolver.current = resolve;
+      setInvoiceConfirm({ rows, nextNumbers });
+    });
+
+  const closeInvoiceConfirmation = (approved: Set<number> | null) => {
+    invoiceConfirmResolver.current?.(approved);
+    invoiceConfirmResolver.current = null;
+    setInvoiceConfirm(null);
+  };
 
   const normalizeEnquiryPhone = (value: unknown) =>
     String(value || '')
@@ -142,6 +168,8 @@ export default function EditEnquiryPage({ params }: EditEnquiryPageProps) {
     const schedIdx = locate(schedList);
     const flat = flatIdx >= 0 ? flatList[flatIdx] ?? null : null;
     const sched = schedIdx >= 0 ? schedList[schedIdx] ?? null : null;
+    // Not in the saved enquiry: a visit added in this edit.
+    if (!flat && !sched) return null;
     const had = (sched?.hearingAidDetails as Record<string, unknown> | undefined) || {};
     return {
       ...(sched || {}),
@@ -353,6 +381,66 @@ export default function EditEnquiryPage({ params }: EditEnquiryPageProps) {
           }))
         : [];
 
+      // Sales returns void the original sale visit's invoice — skip upsert so we do not
+      // recreate an active invoice for a returned sale when saving or adding a later sale.
+      const voidVisitIndices = new Set(collectSaleVisitIndicesVoidedByReturns(visits));
+
+      // Dry run first (no writes, no numbers used): which sale visits keep their invoice and which
+      // would get a new number. Any new number is shown to the user and needs their OK — a visit
+      // that was already saved as a sale is never re-numbered silently.
+      const approvedNewInvoices = new Set<number>();
+      {
+        const planRows: VisitInvoicePlanRow[] = [];
+        const previewVisits = [...visits];
+        for (let visitIndex = 0; visitIndex < previewVisits.length; visitIndex++) {
+          const visit = previewVisits[visitIndex] || {};
+          if (!isInvoicableEnquirySaleVisit(visit)) continue;
+          if (voidVisitIndices.has(visitIndex)) continue;
+          const savedVisit = getSavedVisitSnapshot(enquiry || {}, visit.id, visitIndex);
+          const preview = await previewSaleForEnquiryVisit({
+            db,
+            enquiryId: resolvedParams.id,
+            visitIndex,
+            visit,
+            enquiry: { ...data, visits: previewVisits },
+            priorVisitInvoice: savedVisit?.invoiceNumber,
+          });
+          if (preview.outcome === 'skip') {
+            if (preview.foreignInvoiceDropped) previewVisits[visitIndex] = stripVisitInvoiceLink(visit);
+            continue;
+          }
+          if (preview.outcome === 'keep') {
+            previewVisits[visitIndex] = {
+              ...visit,
+              invoiceNumber: preview.invoiceNumber,
+              linkedSaleId: preview.saleId,
+            };
+          } else if (preview.foreignInvoiceDropped) {
+            previewVisits[visitIndex] = stripVisitInvoiceLink(visit);
+          }
+          planRows.push({
+            visitIndex,
+            ...describeVisitForInvoicePlan(visit, visitIndex),
+            outcome: preview.outcome,
+            keepInvoiceNumber: preview.outcome === 'keep' ? preview.invoiceNumber : undefined,
+            alreadySavedSale: preview.outcome === 'new' && savedVisitShouldAlreadyBeInvoiced(savedVisit),
+          });
+        }
+
+        const newCount = planRows.filter((r) => r.outcome === 'new').length;
+        if (newCount > 0) {
+          let nextNumbers: string[] = [];
+          try {
+            nextNumbers = await peekNextInvoiceNumbers(db, newCount);
+          } catch (e) {
+            console.error('peekNextInvoiceNumbers:', e);
+          }
+          const approved = await askInvoiceConfirmation(planRows, nextNumbers);
+          if (!approved) return; // Back to the form — nothing has been written.
+          approved.forEach((i) => approvedNewInvoices.add(i));
+        }
+      }
+
       // Allocate strict BR-NNNNNN / TR-NNNNNN numbers for any new bookings or home trials
       // that don't already carry one (skips in-office trials). Mutates the local `visits` /
       // `visitSchedules` arrays so the downstream sale-mirror loop and final updateDoc both
@@ -366,10 +454,6 @@ export default function EditEnquiryPage({ params }: EditEnquiryPageProps) {
           visitSchedules.push(...receiptResult.visitSchedules);
         }
       }
-
-      // Sales returns void the original sale visit's invoice — skip upsert so we do not
-      // recreate an active invoice for a returned sale when saving or adding a later sale.
-      const voidVisitIndices = new Set(collectSaleVisitIndicesVoidedByReturns(visits));
 
       // One `sales` invoice per sale visit — update in place on re-save (no duplicate invoice numbers).
       for (let visitIndex = 0; visitIndex < visits.length; visitIndex++) {
@@ -386,9 +470,13 @@ export default function EditEnquiryPage({ params }: EditEnquiryPageProps) {
           // Live array (with invoices assigned earlier in this loop) so no visit can take another's invoice.
           enquiry: { ...data, visits },
           actor,
-          priorVisitInvoice: savedVisit.invoiceNumber,
+          priorVisitInvoice: savedVisit?.invoiceNumber,
+          // Only visits the user approved in the dialog may take a new number from the sequence.
+          allowNewInvoiceNumber: approvedNewInvoices.has(visitIndex),
           onNewSale: (saleId) => void notifyAdminsNewSale(saleId),
         });
+        // Declined in the dialog: leave this visit exactly as it was.
+        if (upsert.newInvoiceDeclined) continue;
         if (upsert.foreignInvoiceDropped) {
           visits[visitIndex] = stripVisitInvoiceLink(visit);
           if (visitSchedules[visitIndex]) {
@@ -620,6 +708,13 @@ export default function EditEnquiryPage({ params }: EditEnquiryPageProps) {
           embeddedInPage={true}
         />
       </Box>
+      <VisitInvoiceConfirmDialog
+        open={Boolean(invoiceConfirm)}
+        rows={invoiceConfirm?.rows ?? []}
+        nextNumbers={invoiceConfirm?.nextNumbers ?? []}
+        onCancel={() => closeInvoiceConfirmation(null)}
+        onConfirm={(approved) => closeInvoiceConfirmation(approved)}
+      />
     </Box>
   );
 } 

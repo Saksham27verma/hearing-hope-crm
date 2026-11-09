@@ -57,6 +57,35 @@ export function shouldAllocateNewInvoiceNumber(args: {
   return args.candidateInvoiceNumbers.length === 0;
 }
 
+/**
+ * What a visit's invoice # will be, decided without touching the invoice sequence:
+ * - `reuse`: the visit / its sale already has a number.
+ * - `existing-sale`: updating a sale row whose own doc holds the number.
+ * - `allocate`: a brand-new number would be taken from the sequence.
+ */
+export type EnquirySaleInvoicePlan =
+  | { kind: 'reuse'; invoiceNumber: string }
+  | { kind: 'existing-sale'; saleId: string }
+  | { kind: 'allocate' };
+
+export function planEnquirySaleInvoiceNumber(args: {
+  existingVisitInvoice?: unknown;
+  existingSalesInvoice?: unknown;
+  priorVisitInvoice?: unknown;
+  currentSaleId?: string;
+}): EnquirySaleInvoicePlan {
+  const candidates = collectCandidateInvoiceNumbers([
+    args.existingSalesInvoice,
+    args.existingVisitInvoice,
+    args.priorVisitInvoice,
+  ]);
+  if (!shouldAllocateNewInvoiceNumber({ currentSaleId: args.currentSaleId, candidateInvoiceNumbers: candidates })) {
+    if (candidates.length > 0) return { kind: 'reuse', invoiceNumber: candidates[0] };
+    return { kind: 'existing-sale', saleId: String(args.currentSaleId) };
+  }
+  return { kind: 'allocate' };
+}
+
 export async function resolveEnquirySaleInvoiceNumber({
   db,
   existingVisitInvoice,
@@ -65,23 +94,21 @@ export async function resolveEnquirySaleInvoiceNumber({
   currentSaleId,
   allocationRetryLimit = DEFAULT_ALLOCATION_RETRY_LIMIT,
 }: ResolveEnquirySaleInvoiceNumberArgs): Promise<string> {
-  const invoiceCandidates = collectCandidateInvoiceNumbers([
-    existingSalesInvoice,
+  const plan = planEnquirySaleInvoiceNumber({
     existingVisitInvoice,
+    existingSalesInvoice,
     priorVisitInvoice,
-  ]);
+    currentSaleId,
+  });
 
   // Updating an existing sale row, or the visit already carries an invoice #:
   // never allocate a new number — that existing number IS this visit's invoice.
-  if (!shouldAllocateNewInvoiceNumber({ currentSaleId, candidateInvoiceNumbers: invoiceCandidates })) {
-    if (invoiceCandidates.length > 0) return invoiceCandidates[0];
-
-    if (currentSaleId) {
-      const snap = await getDoc(doc(db, 'sales', currentSaleId));
-      const fromDoc = normalizeInvoiceNumberString(snap.data()?.invoiceNumber);
-      if (saleHasBillableInvoiceNumber(fromDoc)) return fromDoc;
-      throw new Error('Existing sale is missing a billable invoice number.');
-    }
+  if (plan.kind === 'reuse') return plan.invoiceNumber;
+  if (plan.kind === 'existing-sale') {
+    const snap = await getDoc(doc(db, 'sales', plan.saleId));
+    const fromDoc = normalizeInvoiceNumberString(snap.data()?.invoiceNumber);
+    if (saleHasBillableInvoiceNumber(fromDoc)) return fromDoc;
+    throw new Error('Existing sale is missing a billable invoice number.');
   }
 
   const attempts = Math.max(1, Math.floor(allocationRetryLimit));
