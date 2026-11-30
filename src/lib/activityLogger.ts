@@ -41,7 +41,8 @@ export type ActivityModule =
   | 'Staff'
   | 'Cash Register'
   | 'Inventory'
-  | 'Products';
+  | 'Products'
+  | 'Orders';
 
 export interface ActivityChanges {
   [fieldName: string]: { before: unknown; after: unknown };

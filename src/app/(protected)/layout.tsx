@@ -420,6 +420,11 @@ export default function ProtectedLayout({ children }: { children: React.ReactNod
       ];
     }
 
+    // Orders is opt-in: only staff/audiologists an admin has assigned the module to.
+    if (isAllowedModule('orders')) {
+      allowedPaths.push('/orders');
+    }
+
     const isAllowed = allowedPaths.some((path) => {
       if (pathname === path) return true;
       if (pathname.startsWith(path + '/')) return true;
@@ -447,7 +452,7 @@ export default function ProtectedLayout({ children }: { children: React.ReactNod
       }
       setIsRedirecting(false);
     }
-  }, [userProfile, pathname, shouldHideSidebar, loading, router]);
+  }, [userProfile, pathname, shouldHideSidebar, loading, router]); // isAllowedModule derives from userProfile
 
   useEffect(() => {
     return () => {

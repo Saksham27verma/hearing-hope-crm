@@ -30,6 +30,7 @@ import {
   Inbox,
   BookOpen,
   Coins,
+  ClipboardList,
 } from 'lucide-react';
 
 /**
@@ -62,6 +63,7 @@ export const CRM_NAV_ITEMS: CrmNavItem[] = [
   { text: 'Inventory', path: '/inventory', icon: Package },
   { text: 'Staff stock assign', path: '/staff-stock-assign', icon: PackageSearch },
   { text: 'Purchases', path: '/purchase-management', icon: ShoppingCart },
+  { text: 'Orders', path: '/orders', icon: ClipboardList },
   { text: 'Material In', path: '/material-in', icon: ArrowDownToLine },
   { text: 'Material Out', path: '/material-out', icon: ArrowUpFromLine },
   { text: 'Distribution Sales', path: '/distribution-sales', icon: Truck },
@@ -136,6 +138,7 @@ export const NAV_ITEM_ACCESS_KEYS: Record<string, string[]> = {
     'staff trial',
   ],
   Purchases: ['purchases'],
+  Orders: ['orders'],
   'Material In': ['materials', 'material in'],
   'Material Out': ['deliveries', 'material out'],
   'Distribution Sales': ['distribution sales'],
@@ -166,6 +169,7 @@ export const CRM_MODULE_ACCESS_OPTIONS: { key: string; label: string }[] = [
   { key: 'inventory', label: 'Inventory' },
   { key: 'staff stock assign', label: 'Staff stock assign' },
   { key: 'purchases', label: 'Purchases' },
+  { key: 'orders', label: 'Orders' },
   { key: 'materials', label: 'Material In' },
   { key: 'deliveries', label: 'Material Out' },
   { key: 'distribution sales', label: 'Distribution Sales' },

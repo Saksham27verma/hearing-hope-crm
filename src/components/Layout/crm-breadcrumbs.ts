@@ -4,6 +4,7 @@ const SEGMENT_LABELS: Record<string, string> = {
   products: 'Products',
   inventory: 'Inventory',
   'purchase-management': 'Purchases',
+  orders: 'Orders',
   'material-in': 'Material In',
   'material-out': 'Material Out',
   'distribution-sales': 'Distribution Sales',
