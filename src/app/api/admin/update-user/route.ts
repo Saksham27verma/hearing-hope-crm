@@ -63,6 +63,8 @@ export async function PATCH(req: Request) {
     } else if (centerIdRaw !== undefined) {
       if (centerIdRaw === null || centerIdRaw === '') {
         nextCenterId = null;
+        // `centerIds` takes precedence over `centerId` when resolving scope, so clear it too.
+        nextCenterIds = [];
         assertCanSetCenter(requester, null, null);
       } else {
         nextCenterId = String(centerIdRaw);

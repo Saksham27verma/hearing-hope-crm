@@ -610,6 +610,7 @@ export default function UserManagementPage() {
       allowedModules: editAccessRole === 'admin' ? ['*'] : editAccessModules,
       centerId: editCenterId || null,
       branchId: editCenterId || null,
+      centerIds: editCenterId ? [editCenterId] : [],
       isSuperAdmin: editAccessRole === 'admin' ? editSuperAdmin : false,
     };
     setAllUsers((list) => list.map((row) => (row.uid === targetDocId ? optimistic : row)));
